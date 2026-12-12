@@ -1,6 +1,6 @@
 export type OsrmCoordinate = [number, number];
 export type MannManeuver = { routeDistanceMeters: number; distanceFromPreviousMeters: number; type: string; modifier?: string; roadName?: string; roadRef?: string; position?: OsrmCoordinate; exit?: number; destination?: string; intersections?: Array<{ location?: OsrmCoordinate; bearings?: number[] }> };
-export type MannNavigationSegment = { startDistanceMeters: number; endDistanceMeters: number; roadName?: string; roadRef?: string; mode?: string; position?: OsrmCoordinate };
+export type MannNavigationSegment = { startDistanceMeters: number; endDistanceMeters: number; estimatedSpeedKmh?: number; roadName?: string; roadRef?: string; mode?: string; position?: OsrmCoordinate };
 export type MannRoute = { coordinates: OsrmCoordinate[]; distanceMeters: number; durationSeconds: number; profileSpeedsKmh?: Array<number | null>; maneuvers: MannManeuver[]; navigationSegments: MannNavigationSegment[] };
 export type RoutingErrorCode = 'UPSTREAM_TIMEOUT' | 'BACKEND_TIMEOUT' | 'UPSTREAM_HTTP_ERROR' | 'NO_ROUTE' | 'INVALID_ROUTE_RESPONSE' | 'NETWORK_ERROR';
 
@@ -13,7 +13,7 @@ export const ROUTE_BACKEND_TIMEOUT_MS = 20_000;
 export const ROUTE_MAX_ATTEMPTS = 2;
 const ROUTE_CACHE_TTL_MS = 10 * 60 * 1_000;
 const DEFAULT_OSRM_BASE_URL = 'https://router.project-osrm.org';
-type OsrmStep = { distance?: number; name?: string; ref?: string; mode?: string; destinations?: string; maneuver?: { location?: unknown; type?: unknown; modifier?: unknown; exit?: unknown }; intersections?: Array<{ location?: unknown; bearings?: unknown }> };
+type OsrmStep = { distance?: number; duration?: number; name?: string; ref?: string; mode?: string; destinations?: string; maneuver?: { location?: unknown; type?: unknown; modifier?: unknown; exit?: unknown }; intersections?: Array<{ location?: unknown; bearings?: unknown }> };
 type OsrmResponse = { code?: string; message?: string; routes?: Array<{ distance?: number; duration?: number; geometry?: { coordinates?: unknown }; legs?: Array<{ steps?: OsrmStep[]; annotation?: { speed?: unknown } }> }> };
 type CacheEntry = { expiresAt: number; route: MannRoute };
 const routeCache = new Map<string, CacheEntry>();
@@ -40,6 +40,11 @@ async function requestProvider(baseUrl: string, startLon: number, startLat: numb
   let payload: OsrmResponse;
   try { payload = await response.json() as OsrmResponse; } catch { throw new RoutingError('INVALID_ROUTE_RESPONSE', 'The routing provider returned invalid JSON.', true); }
   if (payload.code === 'NoRoute') throw new RoutingError('NO_ROUTE', 'No drivable route was found between these points.');
+  return normalizeOsrmRoute(payload);
+}
+
+// Valhalla can return OSRM-compatible directions with GeoJSON geometry.
+export function normalizeOsrmRoute(payload: OsrmResponse): MannRoute {
   const route = payload.routes?.[0];
   const coordinates = route?.geometry?.coordinates;
   if (payload.code !== 'Ok' || !route || typeof route.distance !== 'number' || typeof route.duration !== 'number' || !Array.isArray(coordinates)) throw new RoutingError('INVALID_ROUTE_RESPONSE', payload.message || 'The routing provider did not return a usable route.', true);
@@ -59,7 +64,11 @@ async function requestProvider(baseUrl: string, startLon: number, startLat: numb
     const type = optionalString(step.maneuver?.type) ?? 'continue'; const modifier = optionalString(step.maneuver?.modifier); const exit = typeof step.maneuver?.exit === 'number' && Number.isFinite(step.maneuver.exit) ? step.maneuver.exit : undefined; const destination = optionalString(step.destinations);
     const intersections = step.intersections?.flatMap(intersection => { const intersectionLocation = isCoordinate(intersection.location) ? intersection.location : undefined; const bearings = Array.isArray(intersection.bearings) ? intersection.bearings.filter((value): value is number => typeof value === 'number' && Number.isFinite(value)) : []; return intersectionLocation ? [{ location: intersectionLocation, ...(bearings.length ? { bearings } : {}) }] : []; });
     maneuvers.push({ routeDistanceMeters: distance, distanceFromPreviousMeters: stepDistance, type, ...(modifier ? { modifier } : {}), ...(name ? { roadName: name } : {}), ...(ref ? { roadRef: ref } : {}), ...(location ? { position: location } : {}), ...(exit !== undefined ? { exit } : {}), ...(destination ? { destination } : {}), ...(intersections?.length ? { intersections } : {}) });
-    if (name || ref || mode) navigationSegments.push({ startDistanceMeters: distance, endDistanceMeters: distance + stepDistance, ...(name ? { roadName: name } : {}), ...(ref ? { roadRef: ref } : {}), ...(mode ? { mode } : {}), ...(location ? { position: location } : {}) });
+    const estimatedSpeedKmh = typeof step.duration === 'number' && Number.isFinite(step.duration) && step.duration > 0 && stepDistance > 0
+      ? stepDistance / step.duration * 3.6 : undefined;
+    if (stepDistance > 0) navigationSegments.push({ startDistanceMeters: distance, endDistanceMeters: distance + stepDistance,
+      ...(estimatedSpeedKmh ? { estimatedSpeedKmh } : {}), ...(name ? { roadName: name } : {}), ...(ref ? { roadRef: ref } : {}),
+      ...(mode ? { mode } : {}), ...(location ? { position: location } : {}) });
     distance += stepDistance;
   }
   return { coordinates: normalizedCoordinates, distanceMeters: route.distance, durationSeconds: route.duration, ...(profileSpeedsKmh ? { profileSpeedsKmh } : {}), maneuvers, navigationSegments };

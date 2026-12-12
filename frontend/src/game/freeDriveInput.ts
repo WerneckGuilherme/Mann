@@ -23,6 +23,14 @@ export function gamepadDriveInput(gamepad: Gamepad | null): FreeDriveInput {
   return { steering, throttle, brake };
 }
 
+export function gamepadZoomInput(gamepad: Gamepad | null): number {
+  // Standard Gamepad mapping: the right stick's vertical axis is axes[3].
+  const vertical = clamp(gamepad?.axes[3] ?? 0, -1, 1);
+  const deadZone = 0.18;
+  return Math.abs(vertical) <= deadZone ? 0
+    : -Math.sign(vertical) * (Math.abs(vertical) - deadZone) / (1 - deadZone);
+}
+
 export function combineDriveInputs(...inputs: FreeDriveInput[]): FreeDriveInput {
   return inputs.reduce((current, input) => ({
     steering: Math.abs(input.steering) > Math.abs(current.steering) ? input.steering : current.steering,

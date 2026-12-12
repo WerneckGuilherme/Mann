@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { analyzeRoute } from '../frontend/src/game/routeAnalyzer.ts';
-import { advanceSpeed, createSpeedEngineState } from '../frontend/src/game/speedEngine.ts';
+import { advanceSpeed, createSpeedEngineState, desiredSpeedKmh } from '../frontend/src/game/speedEngine.ts';
 import { shortestTurn, smoothFollowPose } from '../frontend/src/game/followCamera.ts';
 import { getVehicle } from '../frontend/src/types/vehicle.ts';
 import { advanceSimulation, createSimulation, getTripAverageKmh } from '../frontend/src/game/simulation.ts';
-import { getRouteProgress } from '../frontend/src/game/routeProgress.ts';
+import { getRouteDistance, getRouteProgress } from '../frontend/src/game/routeProgress.ts';
 import { startGameLoop } from '../frontend/src/game/gameLoop.ts';
-import { fetchDrivingRoute } from '../backend/src/services/osrm.service.ts';
+import { fetchDrivingRoute, normalizeOsrmRoute } from '../backend/src/services/osrm.service.ts';
+import { fetchRoadLegalRoute } from '../backend/src/services/valhalla.service.ts';
 
 const straight = analyzeRoute({ coordinates: [
   { latitude: 0, longitude: 0 }, { latitude: 0, longitude: 0.12 },
@@ -43,7 +44,7 @@ test('a sharp bend triggers gradual braking before the vertex and acceleration a
   assert.ok(speedAfter100 > speedAtCurve + 15, `after: ${speedAfter100}, curve: ${speedAtCurve}`);
 });
 
-test('acceleration ramps in gently and the selected speed is not exceeded to recover trip average', () => {
+test('acceleration ramps in gently while cruising near the selected average', () => {
   let state = createSpeedEngineState();
   let distance = 15000;
   let previousAcceleration = 0;
@@ -56,15 +57,19 @@ test('acceleration ramps in gently and the selected speed is not exceeded to rec
     distance += advanced.distanceMeters;
     assert.ok(Math.abs(state.accelerationMetersPerSecondSquared - previousAcceleration) <= 0.121);
     assert.ok(state.accelerationMetersPerSecondSquared <= 1.65);
-    assert.ok(state.speedKmh <= 81, `speed: ${state.speedKmh}`);
+    assert.ok(state.speedKmh <= 84, `speed: ${state.speedKmh}`);
     previousAcceleration = state.accelerationMetersPerSecondSquared;
   }
   assert.ok(state.speedKmh > 75);
 });
 
-test('a lower-speed road context is anticipated before entering it', () => {
+test('a named urban street is anticipated before leaving a highway', () => {
   const route = analyzeRoute({ coordinates: [0, 0.06, 0.12, 0.18, 0.24, 0.30, 0.36]
-    .map(longitude => ({ latitude: 0, longitude })), profileSpeedsKmh: [110, 110, 110, 110, 110, 50] });
+    .map(longitude => ({ latitude: 0, longitude })), profileSpeedsKmh: [110, 110, 110, 110, 110, 50],
+    navigationSegments: [
+      { startDistanceMeters: 0, endDistanceMeters: 33360, roadName: 'Rodovia BR-040', mode: 'driving' },
+      { startDistanceMeters: 33360, endDistanceMeters: 40032, roadName: 'Rua Central', mode: 'driving' },
+    ] });
   const transition = route.speedTransitions.at(-1);
   assert.ok(transition);
   let distance = transition.distanceMeters - 450;
@@ -80,27 +85,47 @@ test('a lower-speed road context is anticipated before entering it', () => {
   assert.ok(state.speedKmh <= transition.speedKmh + 3);
 });
 
-test('camera follows positions and wrapped bearings without jumping to the target', () => {
+test('camera stays on the car while easing wrapped bearings', () => {
   assert.equal(shortestTurn(350, 10), 20);
   assert.equal(shortestTurn(725, 10), 5);
   let pose = { longitude: -43.94, latitude: -19.92, bearing: 350, pitch: 48 };
   const target = { longitude: -43.939, latitude: -19.919, bearing: 10, pitch: 56 };
   pose = smoothFollowPose(pose, target, 1 / 60, 1);
-  assert.ok(pose.longitude > -43.94 && pose.longitude < target.longitude);
+  assert.equal(pose.longitude, target.longitude);
+  assert.equal(pose.latitude, target.latitude);
   assert.ok(pose.bearing > 350 && pose.bearing < 370);
+  for (let frame = 0; frame < 120; frame++) {
+    const moving = { ...target, longitude: target.longitude + frame * 0.0001 };
+    pose = smoothFollowPose(pose, moving, 1 / 60, 50);
+    assert.equal(pose.longitude, moving.longitude);
+  }
   for (let frame = 0; frame < 90; frame++) pose = smoothFollowPose(pose, target, 1 / 60, 1);
-  assert.ok(Math.abs(pose.longitude - target.longitude) < 0.00001);
   assert.ok(Math.abs(shortestTurn(pose.bearing, target.bearing)) < 1);
 });
 
-test('at 1×, distance and reported average match the map while cruise stays below the selected speed', () => {
+test('route progress remains continuous across many geometry segments', () => {
+  const coordinates = Array.from({ length: 5001 }, (_, index) => ({
+    latitude: 0.000002 * Math.sin(index / 20), longitude: index * 0.00002,
+  }));
+  const route = { coordinates };
+  const total = getRouteDistance(route);
+  let previousLongitude = -Infinity;
+  for (let index = 0; index <= 1000; index++) {
+    const progress = getRouteProgress(route, total * index / 1000);
+    assert.ok(progress.position.longitude >= previousLongitude);
+    assert.ok(Math.abs(progress.progress - index / 1000) < 0.000001);
+    previousLongitude = progress.position.longitude;
+  }
+});
+
+test('at 1×, distance and reported average match the map during variable cruising', () => {
   const route = analyzeRoute({ coordinates: [
     { latitude: 0, longitude: 0 }, { latitude: 0, longitude: 0.12 },
   ], profileSpeedsKmh: [90] });
   let state = { ...createSimulation(72), running: true, speedEngine: { ...createSpeedEngineState(), speedKmh: 72 } };
   for (let second = 0; second < 60; second++) state = advanceSimulation(state, 1, route, getVehicle('car-2'), route.totalDistanceMeters);
   const progress = getRouteProgress({ coordinates: route.coordinates }, state.distanceTraveled);
-  assert.ok(state.distanceTraveled > 1100 && state.distanceTraveled < 1200, `distance: ${state.distanceTraveled}`);
+  assert.ok(state.distanceTraveled > 1100 && state.distanceTraveled < 1250, `distance: ${state.distanceTraveled}`);
   assert.ok(Math.abs(progress.traveledDistance - state.distanceTraveled) < 0.01);
   assert.ok(Math.abs(getTripAverageKmh(state) - state.distanceTraveled / 60 * 3.6) < 0.01);
   assert.ok(Math.abs(state.simulationElapsedSeconds - 60) < 0.01);
@@ -113,7 +138,7 @@ test('fast-forward uses simulated time and trip arrival counts only time spent t
   const initial = { ...createSimulation(36), running: true, timeMultiplier: 5,
     speedEngine: { ...createSpeedEngineState(), speedKmh: 36 } };
   const accelerated = advanceSimulation(initial, 1, route, getVehicle('car-2'), route.totalDistanceMeters);
-  assert.ok(accelerated.distanceTraveled > 40 && accelerated.distanceTraveled < 50);
+  assert.ok(accelerated.distanceTraveled > 40 && accelerated.distanceTraveled < 60);
   assert.ok(Math.abs(accelerated.simulationElapsedSeconds - 5) < 0.01);
   assert.ok(Math.abs(getTripAverageKmh(accelerated) - accelerated.distanceTraveled / 5 * 3.6) < 0.01);
 
@@ -121,7 +146,8 @@ test('fast-forward uses simulated time and trip arrival counts only time spent t
   const arrived = advanceSimulation(nearEnd, 1, route, getVehicle('car-2'), route.totalDistanceMeters);
   assert.equal(arrived.running, false);
   assert.equal(arrived.distanceTraveled, route.totalDistanceMeters);
-  assert.ok(arrived.simulationElapsedSeconds > 0.5 && arrived.simulationElapsedSeconds < 0.6);
+  assert.ok(arrived.simulationElapsedSeconds > 0.45 && arrived.simulationElapsedSeconds < 0.6,
+    `arrival time: ${arrived.simulationElapsedSeconds}`);
 });
 
 test('resuming a suspended tab does not move the vehicle by the suspended time', () => {
@@ -178,11 +204,34 @@ test('OSRM segment speeds and intersection metadata reach the driving model', as
     assert.match(requestedUrl, /annotations=speed/);
     assert.deepEqual(route.profileSpeedsKmh, [36, 72]);
     assert.equal(route.navigationSegments[0].roadName, 'Ponte de teste');
+    assert.equal(route.navigationSegments[0].estimatedSpeedKmh, 49.5);
     assert.deepEqual(route.maneuvers[0].intersections?.[0].bearings, [0, 90, 180, 270]);
   } finally { globalThis.fetch = originalFetch; }
 });
 
-test('road profile, named bridge, crossing and metropolitan segments reduce speed locally', () => {
+test('trip route requests car directions, current heading, and excludes unpaved roads', async () => {
+  const originalFetch = globalThis.fetch;
+  let request: Record<string, any> | undefined;
+  globalThis.fetch = async input => {
+    request = JSON.parse(new URL(String(input)).searchParams.get('json')!);
+    return Response.json({ code: 'Ok', routes: [{ distance: 1200, duration: 90,
+      geometry: { coordinates: [[-43.1, -19.1], [-43.09, -19.1]] },
+      legs: [{ steps: [{ distance: 1200, name: 'Rua Legal', mode: 'driving',
+        maneuver: { type: 'depart', location: [-43.1, -19.1] } }] }] }] });
+  };
+  try {
+    const route = await fetchRoadLegalRoute(-43.1, -19.1, -43.09, -19.1, 92);
+    assert.equal(request?.costing, 'auto');
+    assert.equal(request?.costing_options.auto.exclude_unpaved, true);
+    assert.equal(request?.costing_options.auto.use_tracks, 0);
+    assert.equal(request?.locations[0].heading, 92);
+    assert.equal(request?.format, 'osrm');
+    assert.equal(request?.shape_format, 'geojson');
+    assert.equal(route.navigationSegments[0].roadName, 'Rua Legal');
+  } finally { globalThis.fetch = originalFetch; }
+});
+
+test('road context follows geometry rather than country-specific road names', () => {
   const coordinates = [0, 0.005, 0.01, 0.015, 0.02, 0.025].map(longitude => ({ latitude: 0, longitude }));
   const route = analyzeRoute({ coordinates, profileSpeedsKmh: [110, 100, 40, 90, 90],
     navigationSegments: [
@@ -192,18 +241,18 @@ test('road profile, named bridge, crossing and metropolitan segments reduce spee
     ] });
   assert.equal(route.segments[0].environment, 'highway');
   assert.equal(route.segments[2].environment, 'urban');
-  assert.ok(route.segments[2].recommendedSpeedKmh <= 50);
-  assert.ok(route.segments[3].recommendedSpeedKmh <= 30);
-  assert.ok(route.speedTransitions.some(item => item.speedKmh <= 40));
+  assert.ok(route.segments[2].recommendedSpeedKmh < 60);
+  assert.ok(route.segments[3].recommendedSpeedKmh > route.segments[2].recommendedSpeedKmh);
+  assert.ok(route.speedTransitions.some(item => item.speedKmh < 80));
 });
 
-test('a highway reaches the selected 80 or 120 km/h despite a low OSRM ETA speed', () => {
+test('highway speed follows every selected target despite a low ETA', () => {
   const coordinates = [0, 0.04, 0.08, 0.12].map(longitude => ({ latitude: 0, longitude }));
   const route = analyzeRoute({ coordinates, profileSpeedsKmh: [40, 40, 40],
     navigationSegments: [{ startDistanceMeters: 0, endDistanceMeters: 13344,
       roadName: 'Rodovia BR-040', roadRef: 'BR-040', mode: 'driving' }] });
   assert.ok(route.segments.every(segment => segment.environment === 'highway'));
-  assert.ok(route.segments.every(segment => segment.recommendedSpeedKmh === 120));
+  assert.ok(route.segments.every(segment => segment.recommendedSpeedKmh === Infinity));
   for (const selectedSpeed of [80, 120]) {
     let state = createSpeedEngineState(), distance = 0;
     const steadySpeeds: number[] = [];
@@ -216,10 +265,116 @@ test('a highway reaches the selected 80 or 120 km/h despite a low OSRM ETA speed
       if (second >= 60) steadySpeeds.push(state.speedKmh);
     }
     const mean = steadySpeeds.reduce((sum, value) => sum + value, 0) / steadySpeeds.length;
-    assert.ok(mean >= selectedSpeed * 0.975, `${selectedSpeed} km/h selected, ${mean} km/h achieved`);
-    assert.ok(Math.max(...steadySpeeds) <= selectedSpeed + 0.1);
+    assert.ok(mean >= selectedSpeed * 0.96, `${selectedSpeed} km/h selected, ${mean} km/h achieved`);
+    assert.ok(Math.max(...steadySpeeds) <= Math.min(selectedSpeed * 1.05, getVehicle('car-3').maxSpeedKmh) + 0.5);
     assert.ok(distance > selectedSpeed / 3.6 * 75, `distance at ${selectedSpeed} km/h: ${distance} m`);
   }
+});
+
+test('each vehicle reaches its selected target on an open road within its physical limit', () => {
+  const route = analyzeRoute({ coordinates: [
+    { latitude: 0, longitude: 0 }, { latitude: 0, longitude: 0.5 },
+  ], navigationSegments: [{ startDistanceMeters: 0, endDistanceMeters: 55597,
+    roadName: 'Rodovia BR-040', roadRef: 'BR-040', mode: 'driving' }] });
+  for (const [vehicleId, target] of [['car-1', 90], ['car-2', 120], ['car-3', 160]] as const) {
+    let state = createSpeedEngineState(), distance = 0, highest = 0;
+    const vehicle = getVehicle(vehicleId);
+    for (let second = 0; second < 150; second++) {
+      const advanced = advanceSpeed(state, { route, distanceTraveled: distance,
+        targetAverageKmh: target, actualAverageKmh: target - 5, vehicle, deltaSeconds: 1 });
+      state = advanced.state;
+      distance += advanced.distanceMeters;
+      if (second > 60) highest = Math.max(highest, state.speedKmh);
+      assert.ok(state.speedKmh <= vehicle.maxSpeedKmh + 0.01);
+    }
+    assert.ok(highest >= Math.min(target, vehicle.maxSpeedKmh) - 2, `${vehicleId}: ${highest} km/h`);
+    assert.ok(highest <= vehicle.maxSpeedKmh + 0.5, `${vehicleId}: ${highest} km/h`);
+  }
+});
+
+test('an unlabelled open-road section does not impose a 90 km/h ceiling', () => {
+  const route = analyzeRoute({ coordinates: [
+    { latitude: 0, longitude: 0 }, { latitude: 0, longitude: 0.3 },
+  ] });
+  assert.equal(route.segments[0].recommendedSpeedKmh, Infinity);
+  let state = { ...createSpeedEngineState(), speedKmh: 100 }, distance = 5000;
+  for (let second = 0; second < 60; second++) {
+    const advanced = advanceSpeed(state, { route, distanceTraveled: distance,
+      targetAverageKmh: 120, actualAverageKmh: 100,
+      vehicle: getVehicle('car-2'), deltaSeconds: 1 });
+    state = advanced.state;
+    distance += advanced.distanceMeters;
+  }
+  assert.ok(state.speedKmh > 95, `speed: ${state.speedKmh}`);
+});
+
+test('a low provider ETA without a street name does not lock route guidance at 50 km/h', () => {
+  const longitudes = [0, 0.02, 0.04, 0.06, 0.08, 0.1];
+  const response = normalizeOsrmRoute({ code: 'Ok', routes: [{ distance: 11119, duration: 1112,
+    geometry: { coordinates: longitudes.map(longitude => [longitude, 0]) },
+    legs: [{ annotation: { speed: [10, 10, 10, 10, 10] }, steps: [{
+      distance: 11119, mode: 'driving', maneuver: { type: 'depart', location: [0, 0] },
+    }] }] }] });
+  const route = analyzeRoute({ coordinates: response.coordinates.map(([longitude, latitude]) => ({ latitude, longitude })),
+    distanceMeters: response.distanceMeters, profileSpeedsKmh: response.profileSpeedsKmh,
+    navigationSegments: response.navigationSegments, maneuvers: response.maneuvers.map(m => ({
+      ...m, position: m.position ? { longitude: m.position[0], latitude: m.position[1] } : undefined,
+    })) });
+  assert.ok(route.segments.every(segment => segment.recommendedSpeedKmh === Infinity),
+    `caps: ${route.segments.map(segment => segment.recommendedSpeedKmh)}`);
+  for (const [vehicleId, target] of [['car-1', 90], ['car-2', 120], ['car-3', 160]] as const) {
+    let simulation = { ...createSimulation(target), running: true };
+    let highest = 0;
+    for (let second = 0; second < 110; second++) {
+      simulation = advanceSimulation(simulation, 1, route, getVehicle(vehicleId), route.totalDistanceMeters);
+      highest = Math.max(highest, simulation.speedEngine.speedKmh);
+    }
+    assert.ok(highest >= target - 2, `${vehicleId}: ${highest} km/h, target: ${target}`);
+  }
+});
+
+test('an open highway bend does not force repeated braking below 100 km/h', () => {
+  const coordinates = [
+    { latitude: 0, longitude: 0 },
+    { latitude: 0, longitude: 0.01 },
+    { latitude: 0.0015, longitude: 0.02 },
+    { latitude: 0.003, longitude: 0.03 },
+  ];
+  const route = analyzeRoute({ coordinates, profileSpeedsKmh: [100, 100, 100] });
+  assert.ok(route.segments.every(segment => segment.environment === 'highway'));
+  assert.ok(route.curves.some(curve => curve.turnDegrees >= 8));
+  assert.ok(route.curves.every(curve => curve.speedKmh > 105));
+  let state = { ...createSpeedEngineState(), speedKmh: 110 }, distance = 400;
+  const speeds: number[] = [];
+  for (let second = 0; second < 90 && distance < route.totalDistanceMeters - 100; second++) {
+    const advanced = advanceSpeed(state, { route, distanceTraveled: distance,
+      targetAverageKmh: 110, actualAverageKmh: 100,
+      vehicle: getVehicle('car-2'), deltaSeconds: 1 });
+    state = advanced.state;
+    distance += advanced.distanceMeters;
+    speeds.push(state.speedKmh);
+  }
+  assert.ok(Math.min(...speeds) > 92, `minimum highway speed: ${Math.min(...speeds)}`);
+});
+
+test('the default car can cruise above 90 km/h and terrain changes speed locally', () => {
+  assert.equal(createSimulation().speedKilometersPerHour, 100);
+  const coordinates = [0, 0.01, 0.02, 0.03].map(longitude => ({ latitude: 0, longitude }));
+  const total = 3335.85;
+  const elevationSamples = Array.from({ length: 18 }, (_, index) => {
+    const distanceMeters = total * index / 17;
+    const elevationMeters = distanceMeters < total / 3 ? 0
+      : distanceMeters < total * 2 / 3 ? (distanceMeters - total / 3) / (total / 3) * 70
+      : (total - distanceMeters) / (total / 3) * 70;
+    return { distanceMeters, elevationMeters };
+  });
+  const route = analyzeRoute({ coordinates, profileSpeedsKmh: [110, 110, 110], elevationSamples });
+  const speedAt = (distanceTraveled: number) => desiredSpeedKmh({ route, distanceTraveled,
+    targetAverageKmh: 110, actualAverageKmh: 100, vehicle: getVehicle('car-3') });
+  assert.ok(route.segments[1].gradePercent! > 4);
+  assert.ok(route.segments[2].gradePercent! < -4);
+  assert.ok(speedAt(1600) < speedAt(100), 'uphill target should decrease');
+  assert.ok(speedAt(2800) > speedAt(1600), 'downhill target should recover');
 });
 
 test('an expressway name takes priority over the urban road prefix and low ETA speed', () => {
@@ -228,7 +383,7 @@ test('an expressway name takes priority over the urban road prefix and low ETA s
   ], profileSpeedsKmh: [35], navigationSegments: [{ startDistanceMeters: 0,
     endDistanceMeters: 4448, roadName: 'Avenida Expressa', mode: 'driving' }] });
   assert.equal(route.segments[0].environment, 'highway');
-  assert.equal(route.segments[0].recommendedSpeedKmh, 120);
+  assert.equal(route.segments[0].recommendedSpeedKmh, Infinity);
 });
 
 test('a high-capacity avenue is not held to a 50 km/h city-street target', () => {
@@ -236,9 +391,100 @@ test('a high-capacity avenue is not held to a 50 km/h city-street target', () =>
     { latitude: 0, longitude: 0 }, { latitude: 0, longitude: 0.04 },
   ], profileSpeedsKmh: [82], navigationSegments: [{ startDistanceMeters: 0,
     endDistanceMeters: 4448, roadName: 'Avenida Principal', mode: 'driving' }] });
-  assert.equal(route.segments[0].environment, 'road');
-  assert.ok(route.segments[0].recommendedSpeedKmh >= 80);
-  assert.ok(route.segments[0].recommendedSpeedKmh <= 90);
+  assert.equal(route.segments[0].environment, 'urban');
+  assert.ok(route.segments[0].recommendedSpeedKmh > 60 && route.segments[0].recommendedSpeedKmh < 80);
+});
+
+test('urban streets in several languages use route estimates and stay plausible with a 160 km/h target', () => {
+  const coordinates = [0, 0.004, 0.008, 0.012, 0.016].map(longitude => ({ latitude: 0, longitude }));
+  const segmentLength = 444.78;
+  const route = analyzeRoute({ coordinates, distanceMeters: segmentLength * 4,
+    navigationSegments: [
+      { startDistanceMeters: 0, endDistanceMeters: segmentLength, roadName: 'Calle Mayor', estimatedSpeedKmh: 38, mode: 'driving' },
+      { startDistanceMeters: segmentLength, endDistanceMeters: segmentLength * 2, roadName: 'Straße Mitte', estimatedSpeedKmh: 50, mode: 'driving' },
+      { startDistanceMeters: segmentLength * 2, endDistanceMeters: segmentLength * 3, roadName: 'Rue Centrale', estimatedSpeedKmh: 62, mode: 'driving' },
+      { startDistanceMeters: segmentLength * 3, endDistanceMeters: segmentLength * 4, roadName: 'Via Roma', estimatedSpeedKmh: 72, mode: 'driving' },
+    ] });
+  assert.ok(route.segments.every(segment => segment.environment === 'urban'));
+  const targets = route.segments.map(segment => segment.recommendedSpeedKmh);
+  assert.ok(targets.every((speed, index) => speed <= 72 && (index === 0 || speed > targets[index - 1])), `targets: ${targets}`);
+  let state = { ...createSimulation(160), running: true };
+  for (let second = 0; second < 120 && state.running; second++) {
+    state = advanceSimulation(state, 1, route, getVehicle('car-3'), route.totalDistanceMeters);
+    const index = getRouteProgress({ coordinates }, Math.min(state.distanceTraveled, route.totalDistanceMeters - 1)).segmentIndex;
+    if (state.running) assert.ok(state.speedEngine.speedKmh <= route.segments[index].recommendedSpeedKmh * 1.1 + 3,
+      `${state.speedEngine.speedKmh} km/h on ${route.segments[index].recommendedSpeedKmh} km/h segment`);
+  }
+});
+
+test('short unnamed urban steps are capped while long unnamed open-road steps remain faster', () => {
+  const short = analyzeRoute({ coordinates: [
+    { latitude: 0, longitude: 0 }, { latitude: 0, longitude: 0.002 },
+  ], profileSpeedsKmh: [35], navigationSegments: [
+    { startDistanceMeters: 0, endDistanceMeters: 222, mode: 'driving' },
+  ] });
+  assert.ok(short.segments[0].recommendedSpeedKmh >= 45 && short.segments[0].recommendedSpeedKmh < 60);
+  const long = analyzeRoute({ coordinates: [
+    { latitude: 0, longitude: 0 }, { latitude: 0, longitude: 0.02 },
+  ], profileSpeedsKmh: [35], navigationSegments: [
+    { startDistanceMeters: 0, endDistanceMeters: 2224, mode: 'driving' },
+  ] });
+  assert.equal(long.segments[0].recommendedSpeedKmh, Infinity);
+});
+
+test('numeric Asian city road refs and European urban refs are not highways', () => {
+  for (const [roadName, roadRef] of [
+    ['甲州街道; Koshu-kaido Avenue', '20'], ['Unter den Linden', 'B 2; B 5'],
+  ]) {
+    const route = analyzeRoute({ coordinates: [
+      { latitude: 35, longitude: 139 }, { latitude: 35, longitude: roadRef === '20' ? 139.025 : 139.0076 },
+    ], navigationSegments: [{ startDistanceMeters: 0, endDistanceMeters: roadRef === '20' ? 2300 : 700,
+      roadName, roadRef, estimatedSpeedKmh: 32, mode: 'driving' }] });
+    assert.equal(route.segments[0].environment, 'urban', roadName);
+    assert.ok(route.segments[0].recommendedSpeedKmh >= 45 && route.segments[0].recommendedSpeedKmh < 75, roadName);
+  }
+  const motorway = analyzeRoute({ coordinates: [
+    { latitude: 52, longitude: 13 }, { latitude: 52, longitude: 13.1 },
+  ], navigationSegments: [{ startDistanceMeters: 0, endDistanceMeters: 6800,
+    roadRef: 'A 115; E 51', estimatedSpeedKmh: 84, mode: 'driving' }] });
+  assert.equal(motorway.segments[0].environment, 'highway');
+  assert.equal(motorway.segments[0].recommendedSpeedKmh, Infinity);
+});
+
+test('a mixed city and motorway trip cruises above 40 in town and reaches the chosen road target', () => {
+  const coordinates = [0, 0.03, 0.13].map(longitude => ({ latitude: 0, longitude }));
+  const route = analyzeRoute({ coordinates, distanceMeters: 14455,
+    navigationSegments: [
+      { startDistanceMeters: 0, endDistanceMeters: 3336, roadName: 'Calle Mayor', estimatedSpeedKmh: 25, mode: 'driving' },
+      { startDistanceMeters: 3336, endDistanceMeters: 14455, roadName: 'Autobahn A9', estimatedSpeedKmh: 80, mode: 'driving' },
+    ] });
+  let state = { ...createSimulation(120), running: true };
+  const city: number[] = [], highway: number[] = [];
+  for (let second = 0; second < 700 && state.running; second++) {
+    state = advanceSimulation(state, 1, route, getVehicle('car-3'), route.totalDistanceMeters);
+    if (state.distanceTraveled > 500 && state.distanceTraveled < 3000) city.push(state.speedEngine.speedKmh);
+    if (state.distanceTraveled > 5000 && state.distanceTraveled < route.totalDistanceMeters - 500) highway.push(state.speedEngine.speedKmh);
+  }
+  assert.ok(city.length > 20 && highway.length > 20 && !state.running);
+  const median = (items: number[]) => [...items].sort((a, b) => a - b)[Math.floor(items.length / 2)];
+  assert.ok(median(city) > 40 && median(city) < 70, `city median: ${median(city)}`);
+  assert.ok(median(highway) > 105, `highway median: ${median(highway)}`);
+});
+
+test('a long urban arterial varies speed instead of staying at 54 km/h', () => {
+  const route = analyzeRoute({ coordinates: [
+    { latitude: 0, longitude: 0 }, { latitude: 0, longitude: 0.06 },
+  ], navigationSegments: [{ startDistanceMeters: 0, endDistanceMeters: 6672,
+    roadName: 'Calle Central', estimatedSpeedKmh: 30, mode: 'driving' }] });
+  let state = { ...createSimulation(100), running: true };
+  const speeds: number[] = [];
+  for (let second = 0; second < 450 && state.running; second++) {
+    state = advanceSimulation(state, 1, route, getVehicle('car-2'), route.totalDistanceMeters);
+    if (state.distanceTraveled > 600 && state.distanceTraveled < route.totalDistanceMeters - 500) speeds.push(state.speedEngine.speedKmh);
+  }
+  assert.ok(speeds.length > 100);
+  assert.ok(Math.max(...speeds) > 65, `maximum: ${Math.max(...speeds)}`);
+  assert.ok(Math.max(...speeds) - Math.min(...speeds) > 7, `range: ${Math.max(...speeds) - Math.min(...speeds)}`);
 });
 
 test('turns and multi-road intersections cause braking before the maneuver', () => {
@@ -266,7 +512,7 @@ test('turns and multi-road intersections cause braking before the maneuver', () 
   assert.ok(state.speedKmh < 35, `speed at turn: ${state.speedKmh}`);
 });
 
-test('a long straight road still has gradual speed variation without exceeding the chosen value', () => {
+test('a long straight highway varies gently around the selected cruising average', () => {
   const route = analyzeRoute({ coordinates: [
     { latitude: 0, longitude: 0 }, { latitude: 0, longitude: 0.4 },
   ], profileSpeedsKmh: [110] });
@@ -280,8 +526,11 @@ test('a long straight road still has gradual speed variation without exceeding t
     state = advanced.state;
     if (second > 10) sampled.push(state.speedKmh);
   }
-  assert.ok(Math.max(...sampled) - Math.min(...sampled) > 2, `range: ${Math.max(...sampled) - Math.min(...sampled)}`);
-  assert.ok(Math.max(...sampled) <= 100.1);
+  assert.ok(Math.max(...sampled) - Math.min(...sampled) > 3, `range: ${Math.max(...sampled) - Math.min(...sampled)}`);
+  assert.ok(Math.max(...sampled) <= 105);
+  assert.ok(Math.min(...sampled) >= 95.4);
+  const average = sampled.reduce((sum, speed) => sum + speed, 0) / sampled.length;
+  assert.ok(Math.abs(average - 100) < 3, `average: ${average}`);
 });
 
 test('a 25 km/h OSRM estimate does not lock the vehicle at 24 km/h', () => {
@@ -309,14 +558,13 @@ test('a short low-speed routing edge does not make the car brake for an entire b
     `smoothed target: ${route.segments[1].recommendedSpeedKmh}`);
 });
 
-test('an intersection near the end of a long routing step stays at its map position', () => {
+test('an ordinary through intersection adjusts urban cruise without mandatory braking', () => {
   const coordinates = [0, 0.01, 0.02, 0.03].map(longitude => ({ latitude: 0, longitude }));
-  const route = analyzeRoute({ coordinates, profileSpeedsKmh: [50, 50, 50], maneuvers: [{
+  const route = analyzeRoute({ coordinates, profileSpeedsKmh: [50, 50, 50],
+    navigationSegments: [{ startDistanceMeters: 0, endDistanceMeters: 3336, roadName: 'Rua Central', mode: 'driving' }], maneuvers: [{
     routeDistanceMeters: 0, distanceFromPreviousMeters: 3336, type: 'depart', position: coordinates[0],
     intersections: [{ location: { latitude: 0, longitude: 0.025 }, bearings: [0, 90, 180] }],
   }] });
-  const intersection = route.slowdowns.find(item => item.reason === 'intersection');
-  assert.ok(intersection);
-  assert.ok(intersection.distanceMeters > 2700 && intersection.distanceMeters < 2850,
-    `intersection at ${intersection.distanceMeters} m`);
+  assert.equal(route.slowdowns.filter(item => item.reason === 'intersection').length, 0);
+  assert.ok(route.segments[2].recommendedSpeedKmh < route.segments[0].recommendedSpeedKmh);
 });

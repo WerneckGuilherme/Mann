@@ -1,10 +1,14 @@
 import { createServer } from 'node:http';
+import { existsSync } from 'node:fs';
+import { loadEnvFile } from 'node:process';
 import { handleRoutingRequest } from './routes/routing.routes.js';
 import { handleGeocodingRequest } from './routes/geocoding.routes.js';
 import { handleWeatherRequest } from './routes/weather.routes.js';
 import { handleRadioRequest } from './routes/radio.routes.js';
 import { handleRoadsRequest } from './routes/roads.routes.js';
+import { handleElevationRequest } from './routes/elevation.routes.js';
 
+if (existsSync('.env')) loadEnvFile('.env');
 const port = Number(process.env.PORT ?? 3001);
 const host = process.env.HOST ?? '0.0.0.0';
 const server = createServer(async (request, response) => {
@@ -21,10 +25,11 @@ const server = createServer(async (request, response) => {
   if (await handleGeocodingRequest(request, response, url)) return;
   if (await handleWeatherRequest(request, response, url)) return;
   if (await handleRadioRequest(request, response, url)) return;
+  if (await handleElevationRequest(request, response, url)) return;
   if (await handleRoadsRequest(request, response, url)) return;
   await handleRoutingRequest(request, response, url);
 });
 server.listen(port, host, () => {
   console.log('Mann backend listening on http://' + host + ':' + port);
-  console.log('OSRM base URL: ' + (process.env.OSRM_BASE_URLS ?? process.env.OSRM_BASE_URL ?? 'https://router.project-osrm.org'));
+  console.log('Routing base URL: ' + (process.env.VALHALLA_BASE_URL ?? 'https://valhalla1.openstreetmap.de'));
 });

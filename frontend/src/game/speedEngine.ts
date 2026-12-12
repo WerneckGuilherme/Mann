@@ -4,6 +4,7 @@ import type { AnalyzedRoute, RouteEnvironment } from './routeAnalyzer.ts';
 export interface SpeedDebugInfo {
   currentSpeedKmh: number; targetAverageKmh: number; actualAverageKmh: number;
   vehicleMaxKmh: number; environment: RouteEnvironment; environmentCapKmh: number;
+  terrainGradePercent: number | null; terrainCapKmh: number;
   curvature: number; curveCapKmh: number; lookAheadCapKmh: number; cruiseTargetKmh: number;
   finalTargetKmh: number; accelerationKmhPerSecond: number; brakingKmhPerSecond: number;
 }
@@ -43,11 +44,12 @@ export const createSpeedEngineState = (): SpeedEngineState => ({ speedKmh: 0, ac
 function evaluate(i: Omit<SpeedEngineInput, 'deltaSeconds'>, currentSpeed: number) {
   const segment = segmentAt(i.route, i.distanceTraveled);
   const environmentCap = segment.recommendedSpeedKmh;
+  const terrainCap = Math.min(environmentCap, segment.terrainCapKmh);
   const speedMs = currentSpeed / 3.6;
   const leadMeters = 25 + speedMs * 1.5;
   const horizonMeters = Math.max(450, speedMs * speedMs / (2 * comfortableBraking) + leadMeters);
   let lookAheadCap = Infinity;
-  let curveCap = environmentCap;
+  let curveCap = terrainCap;
 
   // The allowable speed rises with distance from each bend according to v²=u²+2as.
   // This starts braking before the curve, instead of changing target at its vertex.
@@ -85,20 +87,26 @@ function evaluate(i: Omit<SpeedEngineInput, 'deltaSeconds'>, currentSpeed: numbe
     if (ahead <= leadMeters) lookAheadCap = Math.min(lookAheadCap, slowdown.speedKmh);
   }
 
-  // City driving varies on a shorter distance scale than open-road cruising.
-  // This deterministic throttle pattern is smooth and never exceeds the cap.
-  const amplitude = segment.environment === 'urban' ? 0.16 : segment.environment === 'road' ? 0.08 : 0.025;
-  const wavelength = segment.environment === 'urban' ? 40 : segment.environment === 'road' ? 100 : 240;
-  const phase = i.distanceTraveled / wavelength + 0.35 * Math.sin(i.distanceTraveled / (wavelength * 2.7));
-  const cruiseVariation = 1 - amplitude * (0.5 + 0.5 * Math.sin(phase));
-  const cruiseTarget = Math.min(i.vehicle.maxSpeedKmh, environmentCap, i.targetAverageKmh) * cruiseVariation;
+  // The selected value is a cruising average. Long, shallow waves represent
+  // normal throttle adjustments; unlike short oscillations they do not make
+  // the speedometer hunt continuously on an open road.
+  const phase = i.distanceTraveled * 2 * Math.PI / (segment.environment === 'highway' ? 2500 : 1600);
+  const cruiseVariation = segment.environment === 'urban'
+    ? 1 + 0.06 * Math.sin(i.distanceTraveled * 2 * Math.PI / 1100)
+    : 1 + (segment.environment === 'highway' ? 0.045 : 0.035) * Math.sin(phase);
+  const grade = segment.gradePercent ?? 0;
+  const gradeFactor = grade > 2 ? 1 - Math.min(0.08, (grade - 2) * 0.008)
+    : grade < -2 ? 1 + Math.min(0.015, (-grade - 2) * 0.003) : 1;
+  const baseCruise = Math.min(i.vehicle.maxSpeedKmh, terrainCap, i.targetAverageKmh);
+  const cruiseTarget = Math.min(i.vehicle.maxSpeedKmh, baseCruise * cruiseVariation * gradeFactor);
   const finalTarget = Math.max(0, Math.min(cruiseTarget, lookAheadCap));
   const debug: SpeedDebugInfo = {
     currentSpeedKmh: currentSpeed, targetAverageKmh: i.targetAverageKmh,
     actualAverageKmh: i.actualAverageKmh, vehicleMaxKmh: i.vehicle.maxSpeedKmh,
     environment: segment.environment, environmentCapKmh: environmentCap,
+    terrainGradePercent: segment.gradePercent, terrainCapKmh: terrainCap,
     curvature: segment.curvature, curveCapKmh: curveCap,
-    lookAheadCapKmh: Number.isFinite(lookAheadCap) ? lookAheadCap : environmentCap,
+    lookAheadCapKmh: Number.isFinite(lookAheadCap) ? lookAheadCap : terrainCap,
     cruiseTargetKmh: cruiseTarget, finalTargetKmh: finalTarget,
     accelerationKmhPerSecond: Math.min(i.vehicle.acceleration, 1.65 - 0.55 * Math.min(1, currentSpeed / 120)) * 3.6,
     brakingKmhPerSecond: comfortableBraking * 3.6,

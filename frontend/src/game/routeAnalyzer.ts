@@ -4,9 +4,6 @@ import type { Coordinate, NavigationSegment, Route } from '../types/route.ts';
 export type RouteEnvironment = 'urban' | 'road' | 'highway' | 'unknown';
 export type CurveSeverity = 'straight' | 'gentle' | 'moderate' | 'strong';
 
-// Fallback ceilings when the routing provider has no segment speed data.
-// These are simulation targets, not posted speed limits.
-export const ENVIRONMENT_SPEED_CAPS: Record<RouteEnvironment, number> = { urban: 50, road: 90, highway: 120, unknown: 70 };
 export interface RouteCurve { distanceMeters: number; speedKmh: number; turnDegrees: number; }
 export interface SpeedTransition { distanceMeters: number; speedKmh: number; }
 export interface RouteSlowdown { distanceMeters: number; speedKmh: number; holdMeters: number; reason: 'maneuver' | 'intersection'; }
@@ -14,6 +11,7 @@ export interface RouteSegment {
   start: Coordinate; end: Coordinate; distanceMeters: number; bearing: number;
   curvature: number; severity: CurveSeverity; environment: RouteEnvironment;
   recommendedSpeedKmh: number; cumulativeStartMeters: number;
+  gradePercent: number | null; terrainCapKmh: number;
 }
 export interface AnalyzedRoute {
   coordinates: Coordinate[]; segments: RouteSegment[]; curves: RouteCurve[];
@@ -23,11 +21,9 @@ export interface AnalyzedRoute {
 const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value));
 const angleDelta = (a: number, b: number) => Math.abs(((b - a + 540) % 360) - 180);
 const severity = (v: number): CurveSeverity => v < 0.15 ? 'straight' : v < 0.4 ? 'gentle' : v < 0.75 ? 'moderate' : 'strong';
-const urbanName = /\b(rua|avenida|av\.?|street|st\.?|avenue|ave\.?|alameda|travessa|boulevard|pra[cç]a)\b/i;
-const bridgeName = /\b(ponte|bridge|viaduto|overpass)\b/i;
-const crossingName = /\b(travessia|crossing|ferry|balsa)\b/i;
-const highwayName = /\b(rodovia|autoestrada|motorway|highway|freeway|expressway|expressa|express|via\s+r[aá]pida|anel\s+rodovi[aá]rio)\b/i;
-const highwayRef = /\b(?:BR|SP|MG|RJ|PR|RS|SC|BA|GO|DF|ES|MT|MS|PA|PE|CE|RN|PB|AL|SE|PI|MA|TO|RO|AC|AM|RR|AP|I|M|A)[- ]?\d{1,4}\b/i;
+const urbanName = /\b(rua|avenida|avenue|street|strasse|straße|calle|carrera|rue|via|viale|boulevard|travessa|alameda|pra[cç]a|ulica|straat|jalan|dori)\b/i;
+const highwayName = /\b(rodovia|autoestrada|autopista|autobahn|autoroute|autostrada|motorway|highway|freeway|expressway|expressa|express|motorvei|otoyol|高速道路)\b/i;
+const highwayRef = /^(?:A|E|I|M)[ -]?\d{1,4}(?:\b|$)/i;
 
 function firstAtOrAfter(items: Array<{ distanceMeters: number }>, distance: number) {
   let low = 0, high = items.length;
@@ -39,21 +35,21 @@ function firstAtOrAfter(items: Array<{ distanceMeters: number }>, distance: numb
   return low;
 }
 
-function routeContext(profileSpeed: number | null, step: NavigationSegment | undefined, distance: number, total: number): RouteEnvironment {
+function routeContext(profileSpeed: number | null, step: NavigationSegment | undefined, nearbyCrossings: number): RouteEnvironment {
+  if (!step) return profileSpeed !== null && profileSpeed >= 90 ? 'highway' : 'unknown';
   const name = step?.roadName ?? '';
-  // Road identity is stronger evidence than an OSRM ETA speed, which can be
-  // low even on a clear highway. It also covers names such as "Av. Expressa".
-  if (highwayName.test(name) || highwayRef.test(name) || highwayRef.test(step?.roadRef ?? '')) return 'highway';
-  if (profileSpeed !== null && profileSpeed >= 105) return 'highway';
-  // A broad, fast avenue can be a multi-lane arterial rather than a city
-  // street; its routing profile can support 80 km/h without implying 120.
-  if (urbanName.test(name)) return profileSpeed !== null && profileSpeed >= 75 ? 'road' : 'urban';
-  if (profileSpeed !== null) {
-    if (profileSpeed <= 58) return 'urban';
-    return 'road';
-  }
-  if (distance < Math.min(900, total * 0.12) || total - distance < Math.min(900, total * 0.12)) return 'urban';
-  return 'road';
+  const length = step ? step.endDistanceMeters - step.startDistanceMeters : Infinity;
+  const estimate = step?.estimatedSpeedKmh ?? profileSpeed;
+  const explicitHighway = highwayName.test(name) || Boolean(step?.roadRef && highwayRef.test(step.roadRef)
+    && estimate !== null && estimate !== undefined && estimate >= 55 && nearbyCrossings < 3);
+  if (explicitHighway) return 'highway';
+  // Distance and junction density work regardless of the language used for
+  // street names. An ETA alone is never a driving limit or proof of a city.
+  if (nearbyCrossings >= 4 || length < 900 && estimate !== null && estimate !== undefined && estimate < 65 ||
+    urbanName.test(name) && (estimate === null || estimate === undefined || estimate < 90) ||
+    Boolean(name && length < 3000 && nearbyCrossings >= 2 && estimate !== null && estimate !== undefined && estimate < 50)) return 'urban';
+  if (length >= 1800 || estimate !== null && estimate !== undefined && estimate >= 90) return 'highway';
+  return step ? 'road' : 'unknown';
 }
 
 export function analyzeRoute(route: Route): AnalyzedRoute {
@@ -115,6 +111,22 @@ export function analyzeRoute(route: Route): AnalyzedRoute {
     return (areaAt(after, profileSpeedArea, profileValues) - areaAt(before, profileSpeedArea, profileValues)) / valid;
   };
 
+  const elevationAt = (distance: number): number | null => {
+    const samples = route.elevationSamples;
+    if (!samples || samples.length < 2) return null;
+    const d = clamp(distance, 0, total);
+    let low = 0, high = samples.length - 1;
+    while (low < high) {
+      const middle = (low + high) >> 1;
+      if (samples[middle].distanceMeters < d) low = middle + 1;
+      else high = middle;
+    }
+    const right = samples[low], left = samples[Math.max(0, low - 1)];
+    if (!left || !right || right.distanceMeters - left.distanceMeters > 600) return null;
+    const span = right.distanceMeters - left.distanceMeters;
+    return span > 0 ? left.elevationMeters + (right.elevationMeters - left.elevationMeters) * ((d - left.distanceMeters) / span) : right.elevationMeters;
+  };
+
   // OSRM maneuver and intersection points are snapped back onto the same
   // geometry used for vehicle movement, avoiding two competing distance axes.
   const distanceAtPosition = (point: Coordinate, fallback: number, searchStart = fallback - 800, searchEnd = fallback + 800): number => {
@@ -142,7 +154,7 @@ export function analyzeRoute(route: Route): AnalyzedRoute {
   const curveSamples: number[] = [];
   for (let distance = 25; distance < total - 25; distance += 25) curveSamples.push(distance);
   for (let index = 1; index < bearings.length; index++) {
-    if (angleDelta(bearings[index - 1], bearings[index]) >= 20) curveSamples.push(vertexDistances[index]);
+    if (angleDelta(bearings[index - 1], bearings[index]) >= 8) curveSamples.push(vertexDistances[index]);
   }
   curveSamples.sort((a, b) => a - b);
   for (const distance of curveSamples) {
@@ -151,7 +163,9 @@ export function analyzeRoute(route: Route): AnalyzedRoute {
     const turnDegrees = angleDelta(bearingBetweenCoordinates(before, middle), bearingBetweenCoordinates(middle, after));
     if (turnDegrees < 8) continue;
     const radiusMeters = 70 / (turnDegrees * Math.PI / 180);
-    const speedKmh = clamp(Math.sqrt(2.0 * radiusMeters) * 3.6, 20, 100);
+    // Open highway bends can be taken at cruising speed. The previous 100 km/h
+    // ceiling made even a barely visible bend trigger a braking cycle.
+    const speedKmh = clamp(Math.sqrt(2.5 * radiusMeters) * 3.6, 20, 160);
     curves.push({ distanceMeters: distance, speedKmh, turnDegrees });
   }
 
@@ -187,37 +201,44 @@ export function analyzeRoute(route: Route): AnalyzedRoute {
     while (stepIndex + 1 < steps.length && steps[stepIndex].endDistanceMeters <= metadataDistance) stepIndex++;
     const step = steps[stepIndex]?.startDistanceMeters <= metadataDistance && steps[stepIndex]?.endDistanceMeters >= metadataDistance ? steps[stepIndex] : undefined;
     const profileSpeed = profileAt(middle);
-    const environment = routeContext(profileSpeed, step, middle, total);
-    const name = step?.roadName ?? '';
-    const limit = ENVIRONMENT_SPEED_CAPS[environment];
-    // OSRM's distance/duration speed is an ETA estimate, not a posted limit.
-    // On a highway it must not suppress the driver's chosen cruising speed.
-    const roadCruise = environment === 'highway' || profileSpeed === null ? limit : clamp(profileSpeed * 1.15 + 5, 15, 130);
-    let recommendedSpeedKmh = Math.min(limit, roadCruise);
-    if (bridgeName.test(name)) recommendedSpeedKmh = Math.min(recommendedSpeedKmh, 65);
-    if (crossingName.test(name)) recommendedSpeedKmh = Math.min(recommendedSpeedKmh, 30);
-    if (step?.mode && step.mode !== 'driving') recommendedSpeedKmh = Math.min(recommendedSpeedKmh, 20);
     const nearbyCrossings = firstAtOrAfter(crossingItems, middle + 300) - firstAtOrAfter(crossingItems, middle - 300);
-    if (environment === 'urban' && nearbyCrossings >= 4) recommendedSpeedKmh = Math.min(recommendedSpeedKmh, nearbyCrossings >= 8 ? 35 : 42);
+    const environment = routeContext(profileSpeed, step, nearbyCrossings);
+    // On an open road the selected target and the vehicle determine cruising
+    // speed. In a built-up area the route ETA only informs a comfort target;
+    // it is deliberately not treated as a posted speed limit.
+    const estimate = step?.estimatedSpeedKmh ?? profileSpeed;
+    let recommendedSpeedKmh = Infinity;
+    if (environment === 'urban') {
+      const stepLength = step ? step.endDistanceMeters - step.startDistanceMeters : 500;
+      const openStretch = clamp(Math.log2(Math.max(150, stepLength) / 300), 0, 4);
+      const routingHint = estimate === null || estimate === undefined ? 0 : clamp((estimate - 40) * 0.16, -4, 7);
+      recommendedSpeedKmh = clamp(49 + openStretch * 6 + routingHint - nearbyCrossings * 1.2, 38, 78);
+    } else if (environment === 'road' && nearbyCrossings >= 2) {
+      recommendedSpeedKmh = clamp((estimate ?? 80) * 0.8 + 20, 55, 95);
+    }
+    if (step?.mode && step.mode !== 'driving') recommendedSpeedKmh = Math.min(recommendedSpeedKmh, 20);
     const nearbyCurve = curves[firstAtOrAfter(curves, middle - 40)];
     const curvature = nearbyCurve && nearbyCurve.distanceMeters <= middle + 40 ? clamp(nearbyCurve.turnDegrees / 90, 0, 1) : 0;
+    const beforeElevation = elevationAt(middle - 100), afterElevation = elevationAt(middle + 100);
+    const gradePercent = beforeElevation === null || afterElevation === null ? null : clamp((afterElevation - beforeElevation) / 2, -18, 18);
+    // Small grades have little effect; stronger climbs reduce the target and steep
+    // descents apply a modest safety cap. This keeps DEM noise from moving the car.
+    const terrainFactor = gradePercent === null ? 1 : gradePercent >= 0
+      ? clamp(1 - Math.max(0, gradePercent - 1) * 0.012, 0.82, 1)
+      : clamp(1 - Math.max(0, -gradePercent - 3) * 0.005, 0.92, 1);
+    const terrainCapKmh = recommendedSpeedKmh * terrainFactor;
     return { start: coordinates[index], end: coordinates[index + 1], distanceMeters, bearing: bearings[index],
-      curvature, severity: severity(curvature), environment, recommendedSpeedKmh, cumulativeStartMeters: vertexDistances[index] };
+      curvature, severity: severity(curvature), environment, recommendedSpeedKmh, cumulativeStartMeters: vertexDistances[index], gradePercent, terrainCapKmh };
   });
 
-  const segmentEnds = segments.map(segment => ({ distanceMeters: segment.cumulativeStartMeters + segment.distanceMeters }));
-  for (const distance of crossings) {
-    const index = firstAtOrAfter(segmentEnds, distance);
-    const environment = segments[Math.min(index, segments.length - 1)]?.environment;
-    if (environment === 'urban') slowdowns.push({ distanceMeters: distance, speedKmh: 32, holdMeters: 10, reason: 'intersection' });
-    else if (environment === 'road') slowdowns.push({ distanceMeters: distance, speedKmh: 48, holdMeters: 10, reason: 'intersection' });
-  }
+  // Routing intersections include ordinary through junctions. They inform the
+  // local cruise target above; explicit maneuvers handle braking separately.
   slowdowns.sort((a, b) => a.distanceMeters - b.distanceMeters);
 
   const speedTransitions: SpeedTransition[] = [];
   for (let index = 1; index < segments.length; index++) {
-    const nextCap = segments[index].recommendedSpeedKmh;
-    const previousCap = segments[index - 1].recommendedSpeedKmh;
+    const nextCap = Math.min(segments[index].recommendedSpeedKmh, segments[index].terrainCapKmh);
+    const previousCap = Math.min(segments[index - 1].recommendedSpeedKmh, segments[index - 1].terrainCapKmh);
     if (nextCap < previousCap - 5) speedTransitions.push({ distanceMeters: segments[index].cumulativeStartMeters, speedKmh: nextCap });
   }
   return { coordinates, segments, curves, speedTransitions, slowdowns, totalDistanceMeters: total };

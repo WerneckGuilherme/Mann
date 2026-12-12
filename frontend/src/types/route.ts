@@ -1,9 +1,10 @@
 export type Coordinate={latitude:number;longitude:number};
 export interface AdministrativeLocation{city?:string;region?:string;country?:string}
-export interface NavigationSegment{startDistanceMeters:number;endDistanceMeters:number;roadName?:string;roadRef?:string;mode?:string;position?:Coordinate}
+export interface NavigationSegment{startDistanceMeters:number;endDistanceMeters:number;estimatedSpeedKmh?:number;roadName?:string;roadRef?:string;mode?:string;position?:Coordinate}
 export interface NavigationManeuver{routeDistanceMeters:number;distanceFromPreviousMeters:number;type:string;modifier?:string;roadName?:string;roadRef?:string;position?:Coordinate;exit?:number;destination?:string;instruction?:string;intersections?:Array<{location?:Coordinate;bearings?:number[]}>}
 export interface LocationSample{distanceMeters:number;location:AdministrativeLocation}
+export interface ElevationSample{distanceMeters:number;elevationMeters:number}
 export interface AdministrativeSection{startDistanceMeters:number;endDistanceMeters?:number;city?:string;region?:string;country?:string}
-export type Route={coordinates:Coordinate[];distanceMeters?:number;durationSeconds?:number;profileSpeedsKmh?:Array<number|null>;maneuvers?:NavigationManeuver[];navigationSegments?:NavigationSegment[];locationSamples?:LocationSample[];administrativeSections?:AdministrativeSection[]};
+export type Route={coordinates:Coordinate[];distanceMeters?:number;durationSeconds?:number;profileSpeedsKmh?:Array<number|null>;elevationSamples?:ElevationSample[];maneuvers?:NavigationManeuver[];navigationSegments?:NavigationSegment[];locationSamples?:LocationSample[];administrativeSections?:AdministrativeSection[]};
 export type RouteProgress={position:Coordinate;segmentIndex:number;traveledDistance:number;remainingDistance:number;progress:number;bearing:number};
 export interface GeocodingResult{id:string;displayName:string;lat:number;lon:number;}

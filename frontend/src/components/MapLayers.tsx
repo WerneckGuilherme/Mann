@@ -8,15 +8,17 @@ const readTerrain = () => localStorage.getItem(TERRAIN_STORAGE_KEY) !== 'false';
 const readCollisionBorder = () => localStorage.getItem(COLLISION_BORDER_STORAGE_KEY) !== 'false';
 
 // Changes existing MapLibre state only; the map instance and trip state remain intact.
-export default function MapLayers({ map, hasCollisionRoads }: { map: Map | null; hasCollisionRoads: boolean }) {
+export default function MapLayers({ map, hasCollisionRoads, hasGuide, collisionIntensity }: { map: Map | null; hasCollisionRoads: boolean; hasGuide: boolean; collisionIntensity: number }) {
   const { t } = useLanguage();
   const [mode, setMode] = useState<MapViewMode>(() => { const saved = readMode(); return saved === 'hybrid' && !hasMapTilerKey ? 'map' : saved; });
   const [terrain, setTerrain] = useState(readTerrain);
   const [collisionBorder, setCollisionBorder] = useState(readCollisionBorder);
   const [zoom, setZoom] = useState(13);
   const [message, setMessage] = useState<string | null>(null);
-  const borderVisible = hasCollisionRoads && mode !== 'map' && collisionBorder;
-  const terrainActive = terrain && !borderVisible;
+  const borderVisible = hasCollisionRoads && (mode !== 'map' || hasGuide) && collisionBorder && collisionIntensity > 0;
+  const terrainActive = terrain;
+
+  useEffect(() => { if (hasGuide) setCollisionBorder(true); }, [hasGuide]);
 
   useEffect(() => {
     if (!map) return;
@@ -50,13 +52,19 @@ export default function MapLayers({ map, hasCollisionRoads }: { map: Map | null;
   }, [map, mode, borderVisible, collisionBorder]);
 
   useEffect(() => {
+    if (!map) return;
+    if (map.getLayer('mann-road-collision-halo')) map.setPaintProperty('mann-road-collision-halo', 'line-opacity', 0.92 * collisionIntensity);
+    if (map.getLayer('mann-road-collision-edge')) map.setPaintProperty('mann-road-collision-edge', 'line-opacity', 0.98 * collisionIntensity);
+  }, [map, collisionIntensity]);
+
+  useEffect(() => {
     if (!map || !mapSources.terrain) return;
     if (!map.getSource('terrain')) map.addSource('terrain', mapSources.terrain);
-    if (!map.getLayer('mann-hillshade')) map.addLayer({ id: 'mann-hillshade', type: 'hillshade', source: 'terrain', layout: { visibility: terrainActive ? 'visible' : 'none' }, paint: { 'hillshade-exaggeration': 0.18, 'hillshade-shadow-color': '#394536' } }, 'mann-free-roads-line');
+    if (!map.getLayer('mann-hillshade')) map.addLayer({ id: 'mann-hillshade', type: 'hillshade', source: 'terrain', layout: { visibility: terrainActive && mode === 'map' ? 'visible' : 'none' }, paint: { 'hillshade-exaggeration': 0.18, 'hillshade-shadow-color': '#394536' } }, 'mann-free-roads-line');
     map.setTerrain(terrainActive ? { source: 'terrain', exaggeration: 1 } : null);
-    map.setLayoutProperty('mann-hillshade', 'visibility', terrainActive ? 'visible' : 'none');
+    map.setLayoutProperty('mann-hillshade', 'visibility', terrainActive && mode === 'map' ? 'visible' : 'none');
     localStorage.setItem(TERRAIN_STORAGE_KEY, String(terrain));
-  }, [map, terrain, terrainActive]);
+  }, [map, mode, terrain, terrainActive]);
 
   useEffect(() => {
     if (!map) return;
@@ -74,10 +82,10 @@ export default function MapLayers({ map, hasCollisionRoads }: { map: Map | null;
     <button disabled={!map} aria-pressed={mode === 'map'} onClick={() => chooseMode('map')}>{t('mapView')}</button>
     <button disabled={!map} aria-pressed={mode === 'satellite'} onClick={() => chooseMode('satellite')}>{t('satelliteMap')}</button>
     <button disabled={!map} aria-pressed={mode === 'hybrid'} onClick={() => chooseMode('hybrid')}>{t('hybridMap')}</button>
-    <button disabled={!map || borderVisible} aria-pressed={terrainActive} title={borderVisible ? t('collisionTerrainHint') : undefined} onClick={toggleTerrain}>{t('terrain3d')}</button>
-    {hasCollisionRoads && mode !== 'map' && <button className="collision-border-toggle" disabled={!map} aria-pressed={collisionBorder} onClick={() => setCollisionBorder(value => !value)}>{t('collisionBorder')}</button>}
+    <button disabled={!map} aria-pressed={terrainActive} onClick={toggleTerrain}>{t('terrain3d')}</button>
+    {hasCollisionRoads && (mode !== 'map' || hasGuide) && <button className="collision-border-toggle" disabled={!map} aria-pressed={collisionBorder} onClick={() => setCollisionBorder(value => !value)}>{t('collisionBorder')}</button>}
     {borderVisible && terrain && <span role="status">{t('collisionTerrainHint')}</span>}
-    {hasCollisionRoads && mode !== 'map' && collisionBorder && zoom < 15.5 && <span role="status">{t('collisionBorderZoomHint')}</span>}
+    {hasCollisionRoads && (mode !== 'map' || hasGuide) && collisionBorder && zoom < 15.5 && <span role="status">{t('collisionBorderZoomHint')}</span>}
     <label className="map-zoom-control"><span>{t('mapZoom')} · {zoom.toFixed(1)}</span><input type="range" min="2" max="22" step="0.1" value={Math.min(22, Math.max(2, zoom))} disabled={!map} onChange={event => map?.setZoom(Number(event.target.value))} aria-label={t('mapZoom')} /></label>
     {message && <span role="status">{message}</span>}
   </div>;

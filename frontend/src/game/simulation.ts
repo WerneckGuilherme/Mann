@@ -7,7 +7,7 @@ export type SimulationState = {
   timeMultiplier: number; tripStartDateTime: number; simulationElapsedSeconds: number;
   speedEngine: SpeedEngineState; speedDebug: SpeedDebugInfo | null;
 };
-export const createSimulation = (speed = 80, tripStartDateTime = Date.now()): SimulationState => ({
+export const createSimulation = (speed = 100, tripStartDateTime = Date.now()): SimulationState => ({
   speedKilometersPerHour: speed, distanceTraveled: 0, running: false,
   timeMultiplier: 1, tripStartDateTime, simulationElapsedSeconds: 0,
   speedEngine: createSpeedEngineState(), speedDebug: null,

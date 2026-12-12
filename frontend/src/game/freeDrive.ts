@@ -4,7 +4,7 @@ import { bearingBetweenCoordinates } from '../utils/geo.ts';
 
 export type RoadWay = { id: string | number; coordinates: Array<[number, number]>; widthMeters: number; name?: string };
 export type FreeDriveInput = { steering: number; throttle: number; brake: number };
-export type FreeDriveState = { position: Coordinate; bearing: number; speedKmh: number; running: boolean; elapsedSeconds: number; distanceMeters: number; colliding: boolean };
+export type FreeDriveState = { position: Coordinate; bearing: number; speedKmh: number; running: boolean; elapsedSeconds: number; distanceMeters: number; colliding: boolean; terrainGradePercent: number | null };
 type RoadSegment = { ax: number; ay: number; bx: number; by: number; halfWidth: number; road: RoadWay; start: Coordinate; end: Coordinate };
 export type RoadNetwork = { origin: Coordinate; roads: RoadWay[]; segments: RoadSegment[]; cells: Map<string, number[]> };
 
@@ -14,7 +14,9 @@ const cellSize = 40;
 const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value));
 const cellKey = (x: number, y: number) => `${x}:${y}`;
 
-export const roadCollisionHalfWidthMeters = (road: RoadWay) => clamp(road.widthMeters / 2 - 0.9, 1.5, 18);
+// Road widths from vector data are estimates. Leave a small vehicle clearance,
+// while allowing a modest extra margin for centerlines that are mapped narrowly.
+export const roadCollisionHalfWidthMeters = (road: RoadWay) => clamp(road.widthMeters / 2 - 0.45, 1.8, 18);
 export const roadCollisionWidthPixelsAtZoom0 = (road: RoadWay, latitude: number) =>
   2 * roadCollisionHalfWidthMeters(road) * 512 / (2 * Math.PI * radius * Math.cos(latitude * radians));
 
@@ -101,33 +103,56 @@ function moveInsideRoad(network: RoadNetwork, from: Coordinate, to: Coordinate) 
 }
 
 export function createFreeDrive(position: Coordinate, bearing = 0): FreeDriveState {
-  return { position, bearing, speedKmh: 0, running: false, elapsedSeconds: 0, distanceMeters: 0, colliding: false };
+  return { position, bearing, speedKmh: 0, running: false, elapsedSeconds: 0, distanceMeters: 0, colliding: false, terrainGradePercent: null };
 }
 
-export function advanceFreeDrive(state: FreeDriveState, deltaSeconds: number, input: FreeDriveInput, network: RoadNetwork, vehicle: VehicleDefinition): FreeDriveState {
+export function advanceFreeDrive(state: FreeDriveState, deltaSeconds: number, input: FreeDriveInput, network: RoadNetwork, vehicle: VehicleDefinition, steeringSensitivity = 1.5): FreeDriveState {
   if (!state.running || deltaSeconds <= 0 || !network.segments.length) return state;
   const steps = Math.max(1, Math.ceil(deltaSeconds / 0.025));
   const dt = deltaSeconds / steps;
   let position = state.position, bearing = state.bearing, speed = state.speedKmh / 3.6, traveled = 0, collided = false;
   const steering = clamp(input.steering, -1, 1), throttle = clamp(input.throttle, 0, 1), brake = clamp(input.brake, 0, 1);
+  const gradePercent = clamp(state.terrainGradePercent ?? 0, -18, 18);
+  const terrainTargetFactor = clamp(1 - Math.max(0, gradePercent - 1) * 0.006 + Math.max(0, -gradePercent - 3) * 0.003, 0.85, 1.04);
+  const throttleTargetSpeed = vehicle.maxSpeedKmh / 3.6 * throttle * terrainTargetFactor;
   for (let step = 0; step < steps; step++) {
-    const acceleration = throttle > 0.01 ? vehicle.acceleration * throttle - (speed < 0 ? vehicle.braking : 0)
+    const driverAcceleration = throttle > 0.01 ? speed < 0 ? vehicle.braking * throttle
+      : speed < throttleTargetSpeed ? vehicle.acceleration * throttle
+      : speed > throttleTargetSpeed ? -Math.min(vehicle.braking * 0.4, 0.45 + (speed - throttleTargetSpeed) * 0.08) : 0
       : brake > 0.01 ? (speed > 0.15 ? -vehicle.braking * brake : -vehicle.acceleration * 0.55 * brake)
-      : speed > 0 ? -Math.min(1.25, speed / dt) : speed < 0 ? Math.min(1.25, -speed / dt) : 0;
+      : speed > 0 ? -(0.15 + 0.00012 * speed * speed) : speed < 0 ? 0.15 + 0.00012 * speed * speed : 0;
+    const slopeDirection = speed < -0.1 || (Math.abs(speed) <= 0.1 && brake > throttle) ? -1 : 1;
+    const grade = gradePercent / 100;
+    const slopeAcceleration = -9.81 * grade / Math.sqrt(1 + grade * grade) * slopeDirection;
+    let acceleration = driverAcceleration + slopeAcceleration;
+    // Terrain can roll the car when no pedal is pressed, but it must not
+    // reverse the driver's explicit forward or reverse command at low speed.
+    if (throttle > brake && throttle > 0.01 && speed <= 0.15) {
+      acceleration = Math.max(acceleration, vehicle.acceleration * throttle * 0.55);
+    } else if (brake > 0.01) {
+      acceleration = speed > 0.15
+        ? Math.min(acceleration, 0)
+        : Math.min(acceleration, -vehicle.acceleration * 0.55 * brake);
+    }
     const nextSpeed = clamp(speed + acceleration * dt, -15 / 3.6, vehicle.maxSpeedKmh / 3.6);
     const forward = (speed + nextSpeed) / 2 * dt;
-    const steerAngle = steering * (30 * radians) / (1 + Math.pow(Math.abs(nextSpeed * 3.6) / 35, 1.4));
-    const turnRate = Math.abs(nextSpeed) < 0.1 ? 0 : clamp(nextSpeed / 2.7 * Math.tan(steerAngle), -3.2 / Math.max(3, Math.abs(nextSpeed)), 3.2 / Math.max(3, Math.abs(nextSpeed)));
+    const steerAngle = clamp(steering * 35 * clamp(steeringSensitivity, 0.8, 2.5) /
+      (1 + Math.pow(Math.abs(nextSpeed * 3.6) / 50, 1.2)), -70, 70) * radians;
+    const turnRate = Math.abs(nextSpeed) < 0.1 ? 0 : clamp(nextSpeed / 2.4 * Math.tan(steerAngle), -7 / Math.max(3, Math.abs(nextSpeed)), 7 / Math.max(3, Math.abs(nextSpeed)));
     bearing = (bearing + turnRate * dt / radians + 360) % 360;
     const angle = bearing * radians;
     const current = toMeters(position, network.origin);
     const next = fromMeters(current.x + Math.sin(angle) * forward, current.y + Math.cos(angle) * forward, network.origin);
     const moved = moveInsideRoad(network, position, next);
     const actual = toMeters(moved.position, network.origin);
-    traveled += Math.hypot(actual.x - current.x, actual.y - current.y);
+    const actualDistance = Math.hypot(actual.x - current.x, actual.y - current.y);
+    traveled += actualDistance;
     position = moved.position;
     collided ||= moved.collided;
-    speed = moved.collided ? nextSpeed * 0.65 : nextSpeed;
+    // A road-edge contact should not slash speed in one frame. Apply a small
+    // continuous drag while the car is sliding along the boundary instead.
+    const collisionDrag = moved.collided ? 0.45 * dt : 0;
+    speed = Math.sign(nextSpeed) * Math.max(0, Math.abs(nextSpeed) - collisionDrag);
   }
   return { ...state, position, bearing, speedKmh: speed * 3.6,
     elapsedSeconds: state.elapsedSeconds + steps * dt, distanceMeters: state.distanceMeters + traveled, colliding: collided };

@@ -57,3 +57,5 @@ export const mapTilerGlyphs = hasMapTilerKey ? mapTiler('fonts/{fontstack}/{rang
 export const MAP_VIEW_STORAGE_KEY = 'mann-map-view';
 export const TERRAIN_STORAGE_KEY = 'mann-terrain-3d';
 export const COLLISION_BORDER_STORAGE_KEY = 'mann-collision-border';
+export const COLLISION_INTENSITY_STORAGE_KEY = 'mann-collision-intensity';
+export const STEERING_SENSITIVITY_STORAGE_KEY = 'mann-steering-sensitivity';

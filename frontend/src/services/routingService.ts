@@ -35,9 +35,10 @@ async function jsonRequest(url: string, signal?: AbortSignal, timeoutMs = 15_000
 const point = (value?: [number, number]) => value ? { longitude: value[0], latitude: value[1] } : undefined;
 const normalizeIntersections = (items?: RawIntersection[]) => items?.map(item => { const { location, ...rest } = item; return { ...rest, ...(point(location) ? { location: point(location) } : {}) }; });
 
-export async function requestRoute(origin: Coordinate, destination: Coordinate, signal?: AbortSignal): Promise<Route> {
+export async function requestRoute(origin: Coordinate, destination: Coordinate, signal?: AbortSignal, heading?: number): Promise<Route> {
   if (!validCoordinate(origin) || !validCoordinate(destination)) throw new RouteRequestError('INVALID_COORDINATES', 'Origin and destination must contain valid coordinates.');
   const p = new URLSearchParams({ startLon: String(origin.longitude), startLat: String(origin.latitude), endLon: String(destination.longitude), endLat: String(destination.latitude) });
+  if (heading !== undefined && Number.isFinite(heading)) p.set('heading', String((heading % 360 + 360) % 360));
   const body = await jsonRequest('/api/route?' + p, signal, ROUTE_FRONTEND_TIMEOUT_MS) as RouteResponse;
   if (!Array.isArray(body.coordinates) || body.coordinates.length < 2 || !body.coordinates.every(item => Array.isArray(item) && item.length >= 2 && item.every(value => typeof value === 'number' && Number.isFinite(value)))) throw new RouteRequestError('INVALID_ROUTE', 'The route service returned invalid road geometry.');
   if (typeof body.distanceMeters !== 'number' || typeof body.durationSeconds !== 'number') throw new RouteRequestError('INVALID_ROUTE', 'The route service returned incomplete route metadata.');
