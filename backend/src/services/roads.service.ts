@@ -1,10 +1,13 @@
+import { readBytesBounded } from '../infrastructure/response.js';
+import { BoundedCache } from '../infrastructure/cache.js';
+import { tileSlots } from '../infrastructure/external.js';
 import { VectorTile } from '@mapbox/vector-tile';
 import { PbfReader } from 'pbf';
 
 export type RoadWay = { id: string; coordinates: Array<[number, number]>; widthMeters: number; name?: string };
 const zoom = 14;
 const radiusMeters = 900;
-const tileCache = new Map<string, { expires: number; roads: RoadWay[] }>();
+const tileCache = new BoundedCache<RoadWay[]>(80, 32 * 1024 * 1024, 10 * 60_000);
 const inFlight = new Map<string, Promise<RoadWay[]>>();
 const roadWidths: Record<string, number> = {
   motorway: 15, trunk: 12, primary: 10, secondary: 9, tertiary: 8,
@@ -46,22 +49,22 @@ function parseTile(bytes: Uint8Array, x: number, y: number): RoadWay[] {
 async function fetchTile(x: number, y: number): Promise<RoadWay[]> {
   const key = `${zoom}/${x}/${y}`;
   const cached = tileCache.get(key);
-  if (cached && cached.expires > Date.now()) return cached.roads;
+  if (cached) return cached;
   const existing = inFlight.get(key);
   if (existing) return existing;
-  const task = (async () => {
+  const task = tileSlots.run(async () => {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 10_000);
     try {
       const url = `https://tiles.openfreemap.org/planet/latest/${zoom}/${x}/${y}.pbf`;
       const response = await fetch(url, { headers: { 'user-agent': 'Mann/0.1 (free drive)' }, signal: controller.signal });
       if (!response.ok) throw new Error(`Road tile returned HTTP ${response.status}.`);
-      const roads = parseTile(new Uint8Array(await response.arrayBuffer()), x, y);
-      tileCache.set(key, { expires: Date.now() + 10 * 60_000, roads });
-      if (tileCache.size > 120) tileCache.delete(tileCache.keys().next().value!);
+      const bytes = await readBytesBounded(response, 2 * 1024 * 1024);
+      const roads = parseTile(bytes, x, y);
+      tileCache.set(key, roads);
       return roads;
-    } finally { clearTimeout(timer); inFlight.delete(key); }
-  })();
+    } finally { clearTimeout(timer); }
+  }).finally(() => inFlight.delete(key));
   inFlight.set(key, task);
   return task;
 }

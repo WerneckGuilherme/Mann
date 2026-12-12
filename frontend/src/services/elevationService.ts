@@ -54,10 +54,11 @@ export async function fetchElevationsAt(coordinates: Coordinate[], signal?: Abor
 export async function fetchRouteElevationProfile(route: Route, signal?: AbortSignal): Promise<ElevationSample[]> {
   const points = sampleRoute(route);
   if (points.length < 2) return [];
-  const batches = await Promise.all(Array.from({ length: Math.ceil(points.length / 100) }, (_, index) => {
-    const start = index * 100;
-    return fetchBatch(points.slice(start, start + 100), signal);
-  }));
+  const batches: Array<Array<number | null>> = [];
+  for (let index = 0; index < points.length; index += 100) {
+    if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
+    batches.push(await fetchBatch(points.slice(index, index + 100), signal));
+  }
   if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
   return points.flatMap((point, index) => {
     const elevationMeters = batches[Math.floor(index / 100)]?.[index % 100];

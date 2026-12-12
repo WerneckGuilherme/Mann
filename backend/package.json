@@ -6,7 +6,7 @@
   "scripts": {
     "build": "tsc",
     "dev": "tsx watch src/server.ts",
-    "start": "node dist/server.js"
+    "start": "node --max-old-space-size=256 dist/server.js"
   },
   "devDependencies": {
     "@types/node": "^22.20.1",

@@ -12,7 +12,7 @@ function parsePoints(value: string | null): ElevationPoint[] {
   const points = value.split(';').map(pair => {
     const [latText, lonText, ...extra] = pair.split(',');
     const latitude = Number(latText), longitude = Number(lonText);
-    if (extra.length || !Number.isFinite(latitude) || !Number.isFinite(longitude) || Math.abs(latitude) > 90 || Math.abs(longitude) > 180) {
+    if (extra.length || !latText || !lonText || !Number.isFinite(latitude) || !Number.isFinite(longitude) || Math.abs(latitude) > 90 || Math.abs(longitude) > 180) {
       throw new Error('Coordinates must be valid latitude,longitude pairs.');
     }
     return { latitude, longitude };
@@ -30,7 +30,7 @@ export async function handleElevationRequest(request: IncomingMessage, response:
     sendJson(response, 200, { elevation });
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Elevation data is unavailable.';
-    sendJson(response, 502, { error: message });
+    sendJson(response, message.includes('Coordinates') || message.includes('coordinate') ? 400 : 502, { error: message });
   }
   return true;
 }

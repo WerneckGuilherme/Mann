@@ -1,3 +1,4 @@
+import { readJsonBounded } from '../infrastructure/response.js';
 import type { LiveWeather } from './weather.service.js';
 
 type WindyResponse = { ts?: unknown; units?: Record<string, unknown>; [key: string]: unknown };
@@ -50,6 +51,6 @@ export async function fetchWindyWeather(latitude: number, longitude: number, key
         levels: ['surface'], key }),
     });
     if (!response.ok) throw new Error(`Windy returned HTTP ${response.status}.`);
-    return normalizeWindyForecast(await response.json() as WindyResponse, latitude, longitude);
+    return normalizeWindyForecast(await readJsonBounded<WindyResponse>(response, 256 * 1024), latitude, longitude);
   } finally { clearTimeout(timeout); }
 }

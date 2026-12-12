@@ -1,4 +1,5 @@
 import { createServer } from 'node:http';
+import { observeRequest, renderMetrics } from './infrastructure/metrics.js';
 import { existsSync } from 'node:fs';
 import { loadEnvFile } from 'node:process';
 import { handleRoutingRequest } from './routes/routing.routes.js';
@@ -12,6 +13,14 @@ if (existsSync('.env')) loadEnvFile('.env');
 const port = Number(process.env.PORT ?? 3001);
 const host = process.env.HOST ?? '0.0.0.0';
 const server = createServer(async (request, response) => {
+  const path = new URL(request.url ?? '/', 'http://localhost').pathname;
+  observeRequest(request, response, path);
+  if (path === '/internal/metrics') {
+    const token = process.env.MANN_METRICS_TOKEN;
+    const local = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(request.socket.remoteAddress ?? '');
+    if (request.method !== 'GET' || (!local && (!token || request.headers.authorization !== `Bearer ${token}`))) { response.writeHead(403); response.end(); return; }
+    response.writeHead(200, { 'content-type': 'text/plain; version=0.0.4; charset=utf-8', 'cache-control': 'no-store' }); response.end(renderMetrics()); return;
+  }
   response.setHeader('access-control-allow-origin', '*');
   response.setHeader('access-control-allow-methods', 'GET, OPTIONS');
   response.setHeader('access-control-allow-headers', 'content-type');

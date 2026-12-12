@@ -1,3 +1,6 @@
+import { readJsonBounded } from '../infrastructure/response.js';
+import { BoundedCache } from '../infrastructure/cache.js';
+import { externalSlots } from '../infrastructure/external.js';
 export type OsrmCoordinate = [number, number];
 export type MannManeuver = { routeDistanceMeters: number; distanceFromPreviousMeters: number; type: string; modifier?: string; roadName?: string; roadRef?: string; position?: OsrmCoordinate; exit?: number; destination?: string; intersections?: Array<{ location?: OsrmCoordinate; bearings?: number[] }> };
 export type MannNavigationSegment = { startDistanceMeters: number; endDistanceMeters: number; estimatedSpeedKmh?: number; roadName?: string; roadRef?: string; mode?: string; position?: OsrmCoordinate };
@@ -15,8 +18,7 @@ const ROUTE_CACHE_TTL_MS = 10 * 60 * 1_000;
 const DEFAULT_OSRM_BASE_URL = 'https://router.project-osrm.org';
 type OsrmStep = { distance?: number; duration?: number; name?: string; ref?: string; mode?: string; destinations?: string; maneuver?: { location?: unknown; type?: unknown; modifier?: unknown; exit?: unknown }; intersections?: Array<{ location?: unknown; bearings?: unknown }> };
 type OsrmResponse = { code?: string; message?: string; routes?: Array<{ distance?: number; duration?: number; geometry?: { coordinates?: unknown }; legs?: Array<{ steps?: OsrmStep[]; annotation?: { speed?: unknown } }> }> };
-type CacheEntry = { expiresAt: number; route: MannRoute };
-const routeCache = new Map<string, CacheEntry>();
+const routeCache = new BoundedCache<MannRoute>(32, 12 * 1024 * 1024, ROUTE_CACHE_TTL_MS);
 const inFlight = new Map<string, Promise<MannRoute>>();
 
 function isCoordinate(value: unknown): value is OsrmCoordinate { return Array.isArray(value) && value.length >= 2 && typeof value[0] === 'number' && typeof value[1] === 'number' && Number.isFinite(value[0]) && Number.isFinite(value[1]); }
@@ -31,14 +33,15 @@ async function requestProvider(baseUrl: string, startLon: number, startLat: numb
   const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
   let response: Response;
   try {
-    response = await fetch(url, { headers: { accept: 'application/json', 'user-agent': 'Mann/0.1' }, signal: controller.signal });
+    response = await externalSlots.run(() => fetch(url, { headers: { accept: 'application/json', 'user-agent': 'Mann/0.1' }, signal: controller.signal }));
   } catch (error) {
+    clearTimeout(timeoutId);
     if (isAbortError(error)) throw new RoutingError('UPSTREAM_TIMEOUT', 'The routing provider did not respond within the attempt budget.', true);
     throw new RoutingError('NETWORK_ERROR', 'Unable to reach the routing provider.', true);
-  } finally { clearTimeout(timeoutId); }
-  if (!response.ok) throw new RoutingError('UPSTREAM_HTTP_ERROR', `The routing provider returned HTTP ${response.status}.`, response.status >= 500 || response.status === 408 || response.status === 429);
+  }
+  if (!response.ok) { clearTimeout(timeoutId); throw new RoutingError('UPSTREAM_HTTP_ERROR', `The routing provider returned HTTP ${response.status}.`, response.status >= 500 || response.status === 408 || response.status === 429); }
   let payload: OsrmResponse;
-  try { payload = await response.json() as OsrmResponse; } catch { throw new RoutingError('INVALID_ROUTE_RESPONSE', 'The routing provider returned invalid JSON.', true); }
+  try { payload = await readJsonBounded<OsrmResponse>(response, 16 * 1024 * 1024); } catch { throw new RoutingError('INVALID_ROUTE_RESPONSE', 'The routing provider returned invalid JSON.', true); } finally { clearTimeout(timeoutId); }
   if (payload.code === 'NoRoute') throw new RoutingError('NO_ROUTE', 'No drivable route was found between these points.');
   return normalizeOsrmRoute(payload);
 }
@@ -95,11 +98,10 @@ async function fetchWithResilience(startLon: number, startLat: number, endLon: n
 export async function fetchDrivingRoute(startLon: number, startLat: number, endLon: number, endLat: number): Promise<MannRoute> {
   const key = routeKey([startLon, startLat, endLon, endLat]);
   const cached = routeCache.get(key);
-  if (cached && cached.expiresAt > Date.now()) return cached.route;
-  routeCache.delete(key);
+  if (cached) return cached;
   const existing = inFlight.get(key);
   if (existing) return existing;
-  const request = fetchWithResilience(startLon, startLat, endLon, endLat).then(route => { routeCache.set(key, { route, expiresAt: Date.now() + ROUTE_CACHE_TTL_MS }); return route; }).finally(() => inFlight.delete(key));
+  const request = fetchWithResilience(startLon, startLat, endLon, endLat).then(route => { routeCache.set(key, route); return route; }).finally(() => inFlight.delete(key));
   inFlight.set(key, request);
   return request;
 }

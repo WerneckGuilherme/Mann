@@ -51,7 +51,7 @@ test('weather endpoint selects Windy with a server side key and keeps Open-Meteo
         const body = JSON.parse(String(options?.body));
         assert.equal(body.key, 'unit-test-key');
         assert.equal(body.model, 'gfs');
-        return { ok: true, json: async () => windyResponse(Date.now()) } as Response;
+        return new Response(JSON.stringify(windyResponse(Date.now())), { status: 200 });
       }
       throw new Error('Unexpected weather provider');
     };
@@ -62,10 +62,10 @@ test('weather endpoint selects Windy with a server side key and keeps Open-Meteo
     delete process.env.WINDY_POINT_FORECAST_KEY;
     globalThis.fetch = async input => {
       requested.push(String(input));
-      return { ok: true, json: async () => ({ latitude: 40, longitude: -70, current: {
+      return new Response(JSON.stringify({ latitude: 40, longitude: -70, current: {
         time: '2026-10-29T12:00', temperature_2m: 14, relative_humidity_2m: 70,
         precipitation: 6, rain: 6, weather_code: 65, wind_speed_10m: 10,
-      } }) } as Response;
+      } }), { status: 200 });
     };
     const fallback = await fetchLiveWeather(40, -70);
     assert.equal(fallback.source, 'open-meteo');

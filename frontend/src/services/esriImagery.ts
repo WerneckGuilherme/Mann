@@ -38,8 +38,10 @@ async function cropAncestor(data: ArrayBuffer, ancestorZoom: number, z: number, 
 export function installEsriImageryProtocol() {
   // The browser cache still handles normal tiles; this bounded cache avoids requesting
   // the same usable ancestor repeatedly when several nearby tiles are unavailable.
-  const ancestors = new Map<string, ArrayBuffer>();
-  const unavailable = new Set<string>();
+  const ancestors = new Map<string, { data: ArrayBuffer; expires: number }>();
+  const unavailable = new Map<string, number>();
+  let cacheBytes = 0;
+  const ttlMs = 10 * 60_000;
   addProtocol(protocol, async (params, abortController) => {
     const parts = new URL(params.url).pathname.split('/').filter(Boolean);
     const [zoom, x, y] = parts.map(Number);
@@ -50,25 +52,35 @@ export function installEsriImageryProtocol() {
       const scale = 2 ** (zoom - z);
       const tileX = Math.floor(x / scale), tileY = Math.floor(y / scale);
       const key = `${z}/${tileX}/${tileY}`;
-      if (unavailable.has(key)) continue;
-      let data = ancestors.get(key);
+      const blockedUntil = unavailable.get(key);
+      if (blockedUntil && blockedUntil > Date.now()) continue;
+      unavailable.delete(key);
+      const cached = ancestors.get(key);
+      let data = cached && cached.expires > Date.now() ? cached.data : undefined;
+      if (cached && !data) { cacheBytes -= cached.data.byteLength; ancestors.delete(key); }
+      if (data) { ancestors.delete(key); ancestors.set(key, cached!); }
       if (!data) {
         const response = await fetch(tileUrl(z, tileX, tileY), { signal: abortController.signal });
         if (!response.ok) {
           if (response.status === 404) {
-            unavailable.add(key);
+            unavailable.set(key, Date.now() + ttlMs);
+            if (unavailable.size > 256) unavailable.delete(unavailable.keys().next().value!);
             continue;
           }
           throw new Error(`Satellite tile request failed: HTTP ${response.status}`);
         }
         data = await response.arrayBuffer();
         if (isUnavailable(data)) {
-          unavailable.add(key);
-          if (unavailable.size > 256) unavailable.delete(unavailable.values().next().value!);
+          unavailable.set(key, Date.now() + ttlMs);
+          if (unavailable.size > 256) unavailable.delete(unavailable.keys().next().value!);
           continue;
         }
-        ancestors.set(key, data);
-        if (ancestors.size > 96) ancestors.delete(ancestors.keys().next().value!);
+        if (data.byteLength <= 2 * 1024 * 1024) {
+          ancestors.set(key, { data, expires: Date.now() + ttlMs }); cacheBytes += data.byteLength;
+          while (ancestors.size > 96 || cacheBytes > 16 * 1024 * 1024) {
+            const oldest = ancestors.keys().next().value!; cacheBytes -= ancestors.get(oldest)!.data.byteLength; ancestors.delete(oldest);
+          }
+        }
       }
       // MapLibre may transfer the returned buffer to a worker. Keep the cache's
       // original buffer attached for neighboring tile requests.

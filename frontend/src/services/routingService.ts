@@ -46,23 +46,35 @@ export async function requestRoute(origin: Coordinate, destination: Coordinate, 
   return { coordinates: body.coordinates.map(([longitude, latitude]) => ({ latitude, longitude })), distanceMeters: body.distanceMeters, durationSeconds: body.durationSeconds, ...(profileSpeedsKmh ? { profileSpeedsKmh } : {}), navigationSegments: body.navigationSegments ?? [], maneuvers: (body.maneuvers ?? []).map(m => { const { position, intersections, ...rest } = m; return { ...rest, ...(point(position) ? { position: point(position) } : {}), ...(normalizeIntersections(intersections) ? { intersections: normalizeIntersections(intersections) } : {}) }; }) };
 }
 
-const locationCache = new Map<string, AdministrativeLocation | null>();
+const locationCache = new Map<string, { value: AdministrativeLocation | null; expires: number; bytes: number }>();
+let locationCacheBytes = 0;
+function cachedLocation(key: string): AdministrativeLocation | null | undefined {
+  const item = locationCache.get(key); if (!item) return undefined;
+  if (item.expires <= Date.now()) { locationCache.delete(key); locationCacheBytes -= item.bytes; return undefined; }
+  locationCache.delete(key); locationCache.set(key, item); return item.value;
+}
+function storeLocation(key: string, value: AdministrativeLocation | null) {
+  const bytes = key.length * 2 + JSON.stringify(value).length * 2;
+  const old = locationCache.get(key); if (old) locationCacheBytes -= old.bytes;
+  locationCache.delete(key); locationCache.set(key, { value, expires: Date.now() + 24 * 60 * 60_000, bytes }); locationCacheBytes += bytes;
+  while (locationCache.size > 256 || locationCacheBytes > 256 * 1024) { const oldest = locationCache.keys().next().value!; locationCacheBytes -= locationCache.get(oldest)!.bytes; locationCache.delete(oldest); }
+}
 export async function reverseGeocode(c: Coordinate, signal?: AbortSignal): Promise<AdministrativeLocation | null> {
   const key = c.latitude.toFixed(3) + ',' + c.longitude.toFixed(3);
-  if (locationCache.has(key)) return locationCache.get(key) ?? null;
+  const cached = cachedLocation(key); if (cached !== undefined) return cached;
   try {
     const p = new URLSearchParams({ lat: String(c.latitude), lon: String(c.longitude) });
     const body = await jsonRequest('/api/reverse-geocode?' + p, signal);
-    const value = body.location ?? null; locationCache.set(key, value); return value;
-  } catch (error) { if (signal?.aborted) throw error; locationCache.set(key, null); return null; }
+    const value = body.location ?? null; storeLocation(key, value); return value;
+  } catch (error) { if (signal?.aborted) throw error; storeLocation(key, null); return null; }
 }
 function sampleDistances(total: number, route: Route) {
   const spacing = total < 10000 ? 5 : total < 50000 ? Math.min(10, Math.max(5, Math.ceil(total / 8000))) : Math.min(25, Math.max(10, Math.ceil(total / 12000)));
   const distances = [0, total, ...(route.maneuvers ?? []).filter(m => m.routeDistanceMeters > 0 && m.routeDistanceMeters < total && m.distanceFromPreviousMeters > 250).map(m => m.routeDistanceMeters)];
   for (let d = spacing * 1000; d < total; d += spacing * 1000) distances.push(d);
   const sorted = [...new Set(distances.map(d => Math.round(d)))].sort((a, b) => a - b);
-  if (sorted.length <= 12) return sorted;
-  return Array.from({ length: 12 }, (_, index) => sorted[Math.round(index * (sorted.length - 1) / 11)]);
+  if (sorted.length <= 4) return sorted;
+  return Array.from({ length: 4 }, (_, index) => sorted[Math.round(index * (sorted.length - 1) / 3)]);
 }
 export async function enrichRouteLocations(route: Route, signal?: AbortSignal): Promise<Route> {
   const total = route.distanceMeters ?? 0; if (!total) return route;
